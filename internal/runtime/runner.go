@@ -107,15 +107,33 @@ func (r *ExecutorRunner) Run(ctx context.Context, sb Sandbox, invocationID strin
 	stopHookObservation := startHookObservation(execCtx, compiled, sink)
 	defer stopHookObservation()
 	var stoppedAfterDrain atomic.Bool
+	var gateSubmitted <-chan struct{}
+	gateGrace := gateSubmitDrain()
+	if gateGrace > 0 && strings.TrimSpace(options.GateResultPath) != "" {
+		gateSubmitted = adapter.GateSubmitted()
+	}
 	go func() {
-		if waitForProcessTerminalDrain(execCtx, adapter.Completed(), nil) {
-			stoppedAfterDrain.Store(true)
-			cancel()
+		if !waitForTerminalDrain(execCtx, adapter.Completed(), gateSubmitted, nil, gateGrace) {
+			return
 		}
+		stoppedAfterDrain.Store(true)
+		adapter.emit(domain.TelemetryEvent{
+			Category: "verification",
+			Name:     "gate.submit.forced_exit",
+			Phase:    "progress",
+			Level:    "warn",
+			Message:  "已收到节点终态，CLI 未在宽限期内退出，结束进程并按终态结算",
+		})
+		cancel()
 	}()
 	raw, err := sb.Exec(execCtx, command, adapter.Handle)
 	adapter.finishCodeBuddyStream()
-	if adapter.codeBuddyStream != nil && stoppedAfterDrain.Load() && ctx.Err() == nil {
+	// A terminal signal we received (result frame or a successful
+	// submit_gate_result) means the node's outcome is already durable. The
+	// cancel above is our own teardown, not an interrupted run: drop the
+	// process-kill error so runOnce returns normally and the engine reads the
+	// gate result through the usual settlement path instead of requeueing.
+	if stoppedAfterDrain.Load() && ctx.Err() == nil {
 		err = nil
 	}
 	output := strings.TrimSpace(adapter.VisibleOutput())

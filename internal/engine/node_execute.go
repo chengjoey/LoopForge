@@ -532,7 +532,18 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			sb.nodeMu.Unlock()
 		}
 	}()
-	sink := func(event domain.TelemetryEvent) { e.observe(runID, node.ID, event) }
+	// A node execution budget bounds a single CLI invocation. It is armed only
+	// for runOnce calls below; gate commands and settlement keep the parent ctx
+	// so an expiry never cancels the verification or outcome write.
+	budget := newNodeExecutionBudget(func(event domain.TelemetryEvent) {
+		e.observe(runID, node.ID, event)
+	})
+	sink := func(event domain.TelemetryEvent) {
+		if isProgressEvent(event) {
+			budget.touch()
+		}
+		e.observe(runID, node.ID, event)
+	}
 	// gateExec runs a verification-gate command. In cloud mode it executes in
 	// the control-plane sandbox; when the Agent is bound to a CLI Runner
 	// (执行器) it is dispatched to that machine so gates run next to the CLI
@@ -726,10 +737,10 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 	loopFeedback := ""
 	invocationSeq := 0
 	requiresSubmit := false
-	var runOnce func(string) (string, error)
+	var runOnce func(context.Context, string) (string, error)
 	switch node.Type {
 	case "script", "command":
-		runOnce = func(string) (string, error) {
+		runOnce = func(execCtx context.Context, _ string) (string, error) {
 
 			if reported != nil {
 				reported.reset()
@@ -751,16 +762,16 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 				scriptAssets := e.resolveRunScriptMCPAssets(current)
 				if execMachine := e.defaultExecutionRunner(current); execMachine != "" {
 					workspace := runnerWorkspaceRel(current, node.ID)
-					return e.dispatchRunnerScript(ctx, execMachine, current, node.ID, workspace, "shell", bound, target.directory(), effectiveNode.ArtifactOutputs, sb, sb.credentialSnapshot().GitHTTPCredentials["github.com"].Token, sb.credentialSnapshot().GitUserName, sb.credentialSnapshot().GitUserEmail, scriptAssets, targetSink)
+					return e.dispatchRunnerScript(execCtx, execMachine, current, node.ID, workspace, "shell", bound, target.directory(), effectiveNode.ArtifactOutputs, sb, sb.credentialSnapshot().GitHTTPCredentials["github.com"].Token, sb.credentialSnapshot().GitUserName, sb.credentialSnapshot().GitUserEmail, scriptAssets, targetSink)
 				}
-				if err := runtime.ProvisionMCPAssets(ctx, sb, sb.Workspace(), scriptAssets, targetSink); err != nil {
+				if err := runtime.ProvisionMCPAssets(execCtx, sb, sb.Workspace(), scriptAssets, targetSink); err != nil {
 					return "", err
 				}
 				scriptSpec, err := runtime.CommandSpecWithCredentialEnv(runtime.CommandSpec{Argv: []string{"sh", "-lc", bound}, Provider: "script", CredentialBindings: []runtime.CredentialBinding{runtime.BindGit, runtime.BindMCP}}, effectiveNode.CredentialEnv, sb.credentialSnapshot())
 				if err != nil {
 					return "", err
 				}
-				return sb.Exec(ctx, scriptSpec, targetSink)
+				return sb.Exec(execCtx, scriptSpec, targetSink)
 			})
 			if execMachine := e.defaultExecutionRunner(current); execMachine != "" {
 				workspace := runnerWorkspaceRel(current, node.ID)
@@ -817,7 +828,7 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			loopOnExhausted = agent.Loop.OnExhausted
 		}
 		agentLockOwner := workspaceRunID(current)
-		runOnce = func(feedback string) (string, error) {
+		runOnce = func(execCtx context.Context, feedback string) (string, error) {
 			// Same-role nodes share the Agent's control directories in this
 			// checkout, so their CLI invocations take turns.
 			releaseAgent := e.lockAgentInvocation(agentLockOwner, agent.ID)
@@ -935,8 +946,10 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 				// user's platform API key. Gates follow on the same machine and
 				// workspace. An empty selection keeps the cloud mode below.
 				workspace := runnerWorkspaceRel(current, node.ID)
-				result, dispatchErr := e.dispatchRunnerTask(ctx, execMachine, current, effectiveNode, sb, workspace, ex, agent, assets, prompt, invocationID, options, sink)
+				result, dispatchErr := e.dispatchRunnerTask(execCtx, execMachine, current, effectiveNode, sb, workspace, ex, agent, assets, prompt, invocationID, options, sink)
 				if dispatchErr == nil {
+					// Gate commands run after runOnce returns, when the budget
+					// context is already canceled: keep the parent ctx here.
 					gateExec = func(command string, target executionTarget, gateSink runtime.EventSink) (string, error) {
 						return e.dispatchRunnerCommand(ctx, execMachine, runID, node.ID, workspace, bindExecutionTarget(command, target), gateSink)
 					}
@@ -956,12 +969,19 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 			if bindErr != nil {
 				return "", bindErr
 			}
-			return e.runner.Run(ctx, sb, invocationID, ex, agent, boundAssets, prompt, options, sink)
+			return e.runner.Run(execCtx, sb, invocationID, ex, agent, boundAssets, prompt, options, sink)
 		}
 	}
 	if err != nil {
 		failNode(err, nodeRejects(node))
 		return
+	}
+	// Each CLI invocation gets its own budget window. Gate verification and
+	// outcome settlement stay on the parent ctx above.
+	runBounded := func(feedback string) (string, error) {
+		return budget.run(ctx, func(execCtx context.Context) (string, error) {
+			return runOnce(execCtx, feedback)
+		})
 	}
 	gateRejected := false
 	failedAction := ""
@@ -986,9 +1006,9 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 				}
 			}
 		}
-		output, err = runOnce(loopFeedback)
+		output, err = runBounded(loopFeedback)
 		if e.dropLostCLISession(runID, node.ID, output, err) {
-			output, err = runOnce("")
+			output, err = runBounded("")
 		}
 		if err != nil && strings.Contains(err.Error(), "without a terminal result") {
 			e.observe(runID, node.ID, domain.TelemetryEvent{Category: "orchestration", Name: "agent.loop", Phase: "finish", Message: "执行器未返回 result，按工作区产物继续门禁，不再重跑 Agent", Attributes: map[string]any{"iteration": iteration}})
@@ -1016,9 +1036,9 @@ func (e *Engine) executeNode(ctx context.Context, runID string, wf domain.Workfl
 				} else {
 					e.observe(runID, node.ID, domain.TelemetryEvent{Category: "verification", Name: "gate.submit.missing", Phase: "progress", Level: "warn", Message: firstProblem + "，恢复同一 CLI session 要求重新提交", Attributes: map[string]any{"iteration": iteration, "sessionId": sessionID}})
 					prevOutput := output
-					output, err = runOnce(gateMissingRetryMarker)
+					output, err = runBounded(gateMissingRetryMarker)
 					if e.dropLostCLISession(runID, node.ID, output, err) {
-						output, err = runOnce("")
+						output, err = runBounded("")
 					} else if err == nil && domain.HasKnowledgeCitationMarkers(prevOutput) && !domain.HasKnowledgeCitationMarkers(output) {
 						output = prevOutput
 					}

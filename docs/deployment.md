@@ -164,8 +164,19 @@ Runner conversation workspace preparation follows the conversation request's lif
 | `AGENTFLOW_GIT_CLONE_TIMEOUT` | off on the platform, `10m` on execution machines | Whole `git clone`. Execution machines keep their earlier fixed 10 minute limit as the default. |
 | `AGENTFLOW_DOCKER_BUILD_STALL_TIMEOUT` | off | Optional no-output limit for `docker build`. A quiet `RUN` step counts as no output. |
 | `AGENTFLOW_DOCKER_BUILD_TIMEOUT` | off | Whole `docker build`. |
+| `AGENTFLOW_GATE_SUBMIT_DRAIN_TIMEOUT` | `2.5s` | Grace period after a successful `submit_gate_result` before the runner stops a CLI that has not exited. `0` restores the previous behavior (only a protocol result frame starts the drain). Set it on the platform process or execution machine that runs the CLI. |
+| `AGENTFLOW_AGENT_NODE_TIMEOUT` | off | Whole budget for one Agent/CLI invocation. A node that exceeds it fails instead of staying `running`. |
+| `AGENTFLOW_AGENT_NODE_STALL_TIMEOUT` | off | No-progress limit: stops an invocation that emits no tool, model, output, usage, verification or artifact telemetry for this long. Raw `process.stdout`/`process.stderr` (including MCP keepalive polls) does not count as progress. |
 
 A clone that is stopped this way is not retried, since a retry would wait on the same network. When the execution host reaches GitHub or Debian mirrors slowly, point git at a proxy (`git config --global http.proxy`) and use a nearby package mirror in the Dockerfile rather than raising these limits.
+
+### Node execution budgets and alerts
+
+Node budgets are a backstop for a CLI that hangs before producing any terminal signal. Both settings are **off by default** so a deployment can size them against its longest legitimate task; `30m` for the whole budget and `10m`–`15m` for the no-progress limit are reasonable starting points. Set them on the platform process that runs the engine. All values take Go durations; `0` disables a limit.
+
+When a budget expires, the runner cancels only the CLI's context. Gate verification, artifact collection and outcome settlement keep the parent context, so the node is written as `failed` with the reason (`节点执行超过 … 未完成` or `节点连续 … 无进展`) instead of being requeued as a deployment interrupt or silently retried. That `node.failed` event drives the existing notification pipeline, so configured bots receive the usual **节点失败** alert with the reason; no separate alert type is needed. The run timeline also carries `agent.execution.timeout` / `agent.execution.stalled` observations.
+
+`AGENTFLOW_GATE_SUBMIT_DRAIN_TIMEOUT` (above) handles the narrower case where the CLI already submitted a gate result but did not exit; a node budget is the generic fallback for any other silent hang.
 
 ### Self-hosted Git repositories over HTTPS
 

@@ -59,7 +59,7 @@ func (d *Daemon) executeSandboxProcess(ctx context.Context, task domain.RunnerTa
 	}
 	execCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	drainDeadline := batcher.observer.CodeBuddySOPDrainDeadline(execCtx)
+	drainDeadline := batcher.observer.TerminalDrainDeadline(execCtx)
 	type outcome struct {
 		output string
 		err    error

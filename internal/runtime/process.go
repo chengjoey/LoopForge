@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"agentflow/internal/domain"
+	"agentflow/internal/procwatch"
 	"bytes"
 	"context"
 	"errors"
@@ -15,17 +16,41 @@ import (
 
 const processWaitDelay = time.Second
 
+// GateSubmitDrainEnv bounds how long a CLI may stay alive after a successful
+// submit_gate_result tool call. Zero restores the pre-fix behavior (only a
+// protocol result frame starts the trailing drain).
+const (
+	GateSubmitDrainEnv     = "AGENTFLOW_GATE_SUBMIT_DRAIN_TIMEOUT"
+	DefaultGateSubmitDrain = 2500 * time.Millisecond
+)
+
 var errProcessNotStarted = errors.New("process was not started")
 
-func waitForProcessTerminalDrain(ctx context.Context, terminal, finished <-chan struct{}) bool {
+// gateSubmitDrain reads the configured grace period. A missing or malformed
+// value keeps the default; "0" disables the gate-submit signal entirely.
+func gateSubmitDrain() time.Duration {
+	return procwatch.DurationEnv(GateSubmitDrainEnv, DefaultGateSubmitDrain)
+}
+
+// waitForTerminalDrain waits for either the CLI's terminal result frame or a
+// successful submit_gate_result tool call, then gives the process one grace
+// period to flush its output before the caller stops it. A nil signal channel
+// disables that trigger; result frames always keep the conversation drain.
+func waitForTerminalDrain(ctx context.Context, resultFrame, gateSubmitted, finished <-chan struct{}, gateGrace time.Duration) bool {
+	grace := ConversationTerminalResultDrain
 	select {
-	case <-terminal:
+	case <-resultFrame:
+	case <-gateSubmitted:
+		grace = gateGrace
 	case <-ctx.Done():
 		return false
 	case <-finished:
 		return false
 	}
-	timer := time.NewTimer(ConversationTerminalResultDrain)
+	if grace <= 0 {
+		grace = ConversationTerminalResultDrain
+	}
+	timer := time.NewTimer(grace)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
@@ -35,6 +60,12 @@ func waitForProcessTerminalDrain(ctx context.Context, terminal, finished <-chan 
 	case <-finished:
 		return false
 	}
+}
+
+// waitForProcessTerminalDrain preserves the original single-signal drain used
+// by conversation processes and the CodeBuddy background stream.
+func waitForProcessTerminalDrain(ctx context.Context, terminal, finished <-chan struct{}) bool {
+	return waitForTerminalDrain(ctx, terminal, nil, finished, ConversationTerminalResultDrain)
 }
 
 // runCommand streams process telemetry, coordinating the Claude login callback

@@ -137,6 +137,12 @@ func shouldRetryFailedAttempt(node domain.WorkflowNode, attempt int, err error) 
 	if errors.Is(err, ErrWorkspaceControlConfiguration) || errors.Is(err, errSOPArtifactWrite) || errors.Is(err, errNodeArtifactCommit) || isArtifactHandoffFailure(err) {
 		return false
 	}
+	// An execution budget expiry is an environment/stall problem, not a flaky
+	// attempt: retrying it would just burn attempts on the same hang and delay
+	// the node.failed alert. Surface it immediately for a human decision.
+	if errors.Is(err, errAgentExecutionTimeout) || errors.Is(err, errAgentExecutionStalled) {
+		return false
+	}
 	if err != nil && (isMaxTurnsErr(err) || strings.Contains(err.Error(), "verification ") || runtime.IsCwdMountFailure(err)) {
 		return false
 	}

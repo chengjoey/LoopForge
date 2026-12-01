@@ -220,7 +220,8 @@ func (s *codeBuddyBackgroundStream) updateTaskLocked(raw map[string]any, id stri
 
 // CodeBuddySOPDrainDeadline signals when a Runner can stop a CodeBuddy SOP
 // process that is still alive after EOF and the usual trailing output drain.
-// Other Runner processes retain their existing lifetime.
+// It is kept for the CodeBuddy-specific path; TerminalDrainDeadline below is
+// the generalized form used by the Runner task loop.
 func (o *ProtocolObserver) CodeBuddySOPDrainDeadline(ctx context.Context) <-chan struct{} {
 	if o == nil || o.adapter == nil || o.adapter.codeBuddyStream == nil {
 		return nil
@@ -229,6 +230,29 @@ func (o *ProtocolObserver) CodeBuddySOPDrainDeadline(ctx context.Context) <-chan
 	stop := make(chan struct{})
 	go func() {
 		if waitForProcessTerminalDrain(ctx, drained, nil) {
+			close(stop)
+		}
+	}()
+	return stop
+}
+
+// TerminalDrainDeadline signals when a Runner can stop a SOP CLI that stayed
+// alive after emitting either a protocol result frame or a successful
+// submit_gate_result tool call. Unlike the CodeBuddy-only variant it returns a
+// live deadline for every executor kind, so a CLI hung on MCP stdio shutdown
+// cannot leave a runner task (and therefore the LOOP run) running forever.
+func (o *ProtocolObserver) TerminalDrainDeadline(ctx context.Context) <-chan struct{} {
+	if o == nil || o.adapter == nil {
+		return nil
+	}
+	stop := make(chan struct{})
+	var gateSubmitted <-chan struct{}
+	gateGrace := gateSubmitDrain()
+	if gateGrace > 0 {
+		gateSubmitted = o.adapter.GateSubmitted()
+	}
+	go func() {
+		if waitForTerminalDrain(ctx, o.adapter.Completed(), gateSubmitted, nil, gateGrace) {
 			close(stop)
 		}
 	}()

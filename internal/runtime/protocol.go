@@ -38,10 +38,16 @@ type protocolAdapter struct {
 	reasoningBuf       strings.Builder
 	done               chan struct{}
 	once               sync.Once
-	tools              map[string]*toolUseBuf
-	currentToolID      string
-	translate          func(string) []string
-	codeBuddyStream    *codeBuddyBackgroundStream
+	// gateSubmitted closes on the first successful submit_gate_result tool
+	// call. A CLI may write the gate result and then hang during MCP stdio
+	// shutdown without ever emitting a terminal result frame; callers use
+	// this signal to bound the trailing drain instead of waiting forever.
+	gateSubmitted   chan struct{}
+	gateOnce        sync.Once
+	tools           map[string]*toolUseBuf
+	currentToolID   string
+	translate       func(string) []string
+	codeBuddyStream *codeBuddyBackgroundStream
 }
 
 // ProtocolObserver normalizes process output from a remotely executed Agent
@@ -106,7 +112,14 @@ func newProtocolAdapter(ex domain.ExecutorDefinition, sink EventSink) *protocolA
 }
 
 func makeProtocolAdapter(ex domain.ExecutorDefinition, sink EventSink, parser protocolParser, adapterID string) *protocolAdapter {
-	return &protocolAdapter{ex: ex, sink: sink, parser: parser, adapterID: adapterID, done: make(chan struct{})}
+	return &protocolAdapter{
+		ex:            ex,
+		sink:          sink,
+		parser:        parser,
+		adapterID:     adapterID,
+		done:          make(chan struct{}),
+		gateSubmitted: make(chan struct{}),
+	}
 }
 
 func (a *protocolAdapter) Completed() <-chan struct{} {
@@ -114,6 +127,12 @@ func (a *protocolAdapter) Completed() <-chan struct{} {
 		return a.codeBuddyStream.drained
 	}
 	return a.done
+}
+
+// GateSubmitted reports the first successful submit_gate_result tool call.
+// The channel stays open until that tool result arrives and closes only once.
+func (a *protocolAdapter) GateSubmitted() <-chan struct{} {
+	return a.gateSubmitted
 }
 
 func (a *protocolAdapter) Finished() bool {
@@ -239,6 +258,20 @@ func (a *protocolAdapter) emit(event domain.TelemetryEvent) {
 	}
 	if event.Category == "tool" && event.Tool == nil {
 		event.Tool = &domain.ToolObservation{Name: event.Message, Operation: event.Name, CallID: event.ToolCallID}
+	}
+	if event.Category == "tool" && event.Phase == "finish" && event.Tool != nil &&
+		isSubmitGateToolName(event.Tool.Name) && event.Tool.Success != nil && *event.Tool.Success {
+		a.gateOnce.Do(func() {
+			close(a.gateSubmitted)
+			// Observability: make the "result submitted, waiting for the CLI to
+			// exit" window visible instead of a silent, unbounded hang.
+			a.emit(domain.TelemetryEvent{
+				Category: "verification",
+				Name:     "gate.submit.waiting_exit",
+				Phase:    "progress",
+				Message:  "已收到 submit_gate_result，等待 CLI 退出",
+			})
+		})
 	}
 	if event.Category == "model" {
 		event.ModelOperation = &domain.ModelObservation{Provider: event.Provider, Model: event.Model, Operation: event.Name}
